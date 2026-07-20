@@ -77,7 +77,10 @@ class VocalsCharter:
         timing_offset: float = 0.0,  # Static offset disabled — dynamic alignment handles latency
         dynamic_alignment: bool = True,  # Enable onset-based dynamic alignment
         alignment_tolerance: float = 0.06,  # Max time to shift a word to reach onset (was 0.15 — caused mis-snaps to nearby breaths/harmonics)
+        language: str = None,  # Whisper language code; None = detect from vocal stem
     ):
+        import os
+        self.language = language or os.environ.get("STRUM_VOCALS_LANG") or None
         self.whisper_model_name = whisper_model
         self.device = device
         self.harmony_threshold = harmony_threshold
@@ -88,6 +91,7 @@ class VocalsCharter:
         self.alignment_tolerance = alignment_tolerance
         
         self._whisper_model = None
+        self._whisper_backend = None
         self._hyphenator = pyphen.Pyphen(lang='en')
         self._cached_onsets = None  # Cache vocal onsets for reuse
         
@@ -98,16 +102,65 @@ class VocalsCharter:
         self.pitchless_voiced_ratio_threshold = 0.15  # Less than 15% voiced frames
         
     def _load_whisper(self):
-        """Lazy load Whisper model."""
+        """Lazy load Whisper model — faster-whisper (CTranslate2, ~4x faster on
+        CPU) when available, original openai-whisper otherwise."""
         if self._whisper_model is None:
-            import whisper
-            logger.info(f"Loading Whisper model: {self.whisper_model_name}")
-            self._whisper_model = whisper.load_model(
-                self.whisper_model_name,
-                device=self.device
-            )
+            try:
+                from faster_whisper import WhisperModel
+                logger.info(f"Loading faster-whisper model: {self.whisper_model_name} (CPU int8)")
+                self._whisper_model = WhisperModel(
+                    self.whisper_model_name, device="cpu", compute_type="int8")
+                self._whisper_backend = "faster"
+            except ImportError:
+                import whisper
+                logger.info(f"Loading Whisper model: {self.whisper_model_name}")
+                self._whisper_model = whisper.load_model(
+                    self.whisper_model_name,
+                    device=self.device
+                )
+                self._whisper_backend = "openai"
         return self._whisper_model
-    
+
+    def _resolve_language(self, audio_path: str) -> str:
+        """Explicit language, or Whisper language detection on the loudest 30s
+        window of the vocal stem (song intros are often instrumental)."""
+        if self.language:
+            logger.info(f"Vocals language: {self.language} (explicit)")
+            return self.language
+        try:
+            model = self._load_whisper()
+            import librosa
+            audio, _ = librosa.load(audio_path, sr=16000, mono=True)
+            sr = 16000
+            win = 30 * sr
+            if len(audio) > win:
+                hop = 5 * sr
+                starts = range(0, len(audio) - win, hop)
+                rms = [float((audio[s:s + win] ** 2).mean()) for s in starts]
+                best = list(starts)[rms.index(max(rms))]
+                segment = audio[best:best + win]
+            else:
+                segment = audio
+            if self._whisper_backend == "faster":
+                # info carries language detection for the given audio; the
+                # segments generator is never consumed, so this stays cheap
+                _, info = model.transcribe(segment, language=None)
+                lang, p = info.language, info.language_probability
+            else:
+                import whisper, torch
+                mel = whisper.log_mel_spectrogram(
+                    whisper.pad_or_trim(torch.from_numpy(segment)),
+                    n_mels=model.dims.n_mels).to(model.device)
+                _, probs = model.detect_language(mel)
+                lang = max(probs, key=probs.get)
+                p = probs[lang]
+            logger.info(f"Vocals language: {lang} (detected, p={p:.2f})")
+            self.language = lang
+            return lang
+        except Exception as exc:
+            logger.warning(f"Language detection failed ({exc}); Whisper will auto-detect")
+            return None
+
     def transcribe_lyrics(self, audio_path: str) -> list[dict]:
         """
         Transcribe lyrics with word-level timestamps using Whisper.
@@ -125,13 +178,28 @@ class VocalsCharter:
         logger.info(f"Transcribing lyrics from: {audio_path}")
         
         model = self._load_whisper()
-        
+        lang = self._resolve_language(audio_path)
+        if lang:
+            try:
+                self._hyphenator = pyphen.Pyphen(lang=lang)
+            except Exception:
+                logger.warning(f"pyphen has no '{lang}' dictionary; keeping 'en' hyphenation")
+
         # Transcribe with word timestamps
-        result = model.transcribe(
-            audio_path,
-            word_timestamps=True,
-            language="en"  # Can be made configurable
-        )
+        if self._whisper_backend == "faster":
+            segments, _ = model.transcribe(
+                audio_path, word_timestamps=True, language=lang)
+            # adapt to the openai-whisper result shape the loop below expects
+            result = {"segments": [
+                {"words": [{"word": w.word, "start": w.start, "end": w.end}
+                           for w in (seg.words or [])]}
+                for seg in segments]}
+        else:
+            result = model.transcribe(
+                audio_path,
+                word_timestamps=True,
+                language=lang  # None lets Whisper auto-detect per window
+            )
         
         # Extract words with timestamps and apply timing offset
         words = []
@@ -152,6 +220,18 @@ class VocalsCharter:
                     'end': end
                 })
         
+        # YARN: no numeric shorthand in lyrics — spell out small numbers
+        num_words = {"pl": {"1": "jeden", "2": "dwa", "3": "trzy", "4": "cztery",
+                            "5": "pięć", "6": "sześć", "7": "siedem", "8": "osiem",
+                            "9": "dziewięć", "10": "dziesięć"},
+                     "en": {"1": "one", "2": "two", "3": "three", "4": "four",
+                            "5": "five", "6": "six", "7": "seven", "8": "eight",
+                            "9": "nine", "10": "ten"}}.get(self.language or "en", {})
+        for w in words:
+            bare = w["word"].strip(".,!?")
+            if bare in num_words:
+                w["word"] = w["word"].replace(bare, num_words[bare])
+
         logger.info(f"Transcribed {len(words)} words (timing offset: {self.timing_offset:+.3f}s)")
         
         # Filter out harmony/layer duplicates - same or similar words detected close together
@@ -863,15 +943,24 @@ class VocalsCharter:
         # Step 2: Detect pitches (frame-level for pitch lookup)
         times, pitches, confidences, _ = self.detect_pitches(audio_path)
         
-        # Step 3: Always use Whisper for timing (detects actual audio)
-        # Then optionally use LRCLIB lyrics to correct the text
+        # Step 3: word timing. Whisper always runs (it tells us how many words
+        # are actually sung); fetched ground-truth text is used via forced
+        # alignment only when it covers the sung structure — lyrics sites often
+        # write repeated choruses once, which would leave later choruses empty.
         logger.info("Using Whisper for word-level timing detection")
         words = self.transcribe_lyrics(audio_path)
-        
-        # If we have LRCLIB lyrics, use them to correct Whisper's text
-        # (Whisper hears the audio correctly timing-wise, but may mishear words)
         if lyrics_result and lyrics_result.text:
-            words = self._align_lyrics_to_whisper(words, lyrics_result.text)
+            fa_words = self._force_align_lyrics(audio_path, lyrics_result.text)
+            if fa_words and len(fa_words) >= 0.7 * max(len(words), 1):
+                logger.info(f"Word timing source: forced alignment of fetched lyrics "
+                            f"({len(fa_words)} words vs Whisper's {len(words)})")
+                words = fa_words
+            else:
+                if fa_words:
+                    logger.info(f"Fetched lyrics cover only {len(fa_words)} of "
+                                f"~{len(words)} sung words (chorus shorthand?) — "
+                                "using Whisper timing + text overlay instead")
+                words = self._align_lyrics_to_whisper(words, lyrics_result.text)
         
         # Step 3.5: Dynamic alignment - snap words to actual vocal onsets
         # This fixes variable Whisper latency throughout the song
@@ -1058,6 +1147,74 @@ class VocalsCharter:
         logger.info(f"Converted {len(synced)} synced lines to {len(words)} words (offset: {offset:+.2f}s, scale: {scale:.4f})")
         return words
     
+    def _force_align_lyrics(self, audio_path: str, lyrics_text: str) -> Optional[list[dict]]:
+        """Forced alignment of fetched ground-truth lyrics to the vocal stem
+        using torchaudio's multilingual MMS_FA (wav2vec2) aligner.
+
+        Returns [{'word','start','end'}] with the ORIGINAL spelling, or None
+        when alignment fails / scores poorly (e.g. lyrics use "Ref." shorthand
+        so the text doesn't match the sung structure) — caller then falls back
+        to Whisper timing + text overlay.
+        """
+        try:
+            import re
+            import unicodedata
+            import torch
+            import torchaudio
+            from torchaudio.pipelines import MMS_FA as bundle
+
+            def normalize(w: str) -> str:
+                w = w.lower().replace("ł", "l")
+                w = unicodedata.normalize("NFD", w)
+                w = "".join(c for c in w if unicodedata.category(c) != "Mn")
+                return re.sub(r"[^a-z']", "", w)
+
+            originals, transcript = [], []
+            for w in lyrics_text.split():
+                n = normalize(w)
+                if n:
+                    originals.append(w)
+                    transcript.append(n)
+            if len(transcript) < 10:
+                return None
+
+            if getattr(self, "_fa_model", None) is None:
+                logger.info("Loading MMS forced-alignment model (first use downloads ~1.2 GB)...")
+                self._fa_model = bundle.get_model(with_star=False).to("cpu").eval()
+                self._fa_tokenizer = bundle.get_tokenizer()
+                self._fa_aligner = bundle.get_aligner()
+
+            # torchaudio.load needs torchcodec in 2.11; librosa avoids the dep
+            y, _ = librosa.load(audio_path, sr=bundle.sample_rate, mono=True)
+            wav = torch.from_numpy(y).unsqueeze(0)
+            with torch.inference_mode():
+                emission, _ = self._fa_model(wav)
+                spans = self._fa_aligner(emission[0], self._fa_tokenizer(transcript))
+
+            sec_per_frame = wav.shape[1] / emission.shape[1] / bundle.sample_rate
+            words, scores = [], []
+            for orig, word_spans in zip(originals, spans):
+                if not word_spans:
+                    continue
+                start = word_spans[0].start * sec_per_frame
+                end = word_spans[-1].end * sec_per_frame
+                if end - start > 2.0:  # aligner absorbed leading silence/instrumental
+                    start = end - 0.6
+                words.append({"word": orig, "start": start, "end": max(end, start + 0.01)})
+                scores.append(sum(s.score for s in word_spans) / len(word_spans))
+            if not words:
+                return None
+            mean_score = sum(scores) / len(scores)
+            if mean_score < 0.55:
+                logger.info(f"Forced alignment score too low ({mean_score:.2f}) — "
+                            "lyrics text likely doesn't match sung structure; falling back")
+                return None
+            logger.info(f"Forced alignment: {len(words)} words, mean score {mean_score:.2f}")
+            return words
+        except Exception as exc:
+            logger.warning(f"Forced alignment failed ({exc}); falling back to Whisper timing")
+            return None
+
     def _align_lyrics_to_whisper(
         self,
         whisper_words: list[dict],

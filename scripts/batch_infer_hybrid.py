@@ -782,7 +782,8 @@ def separate_drums_6stem(drums_path: Path, output_dir: Path) -> Path | None:
     try:
         subprocess.run(
             cmd, cwd=str(msst_dir),
-            check=True, capture_output=True, text=True, timeout=900,
+            check=True, capture_output=True, text=True,
+            timeout=int(os.environ.get("STRUM_DRUMSEP_TIMEOUT", "900")),
         )
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
         logger.warning(f"  6-stem drumsep failed: {e}")

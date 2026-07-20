@@ -127,6 +127,90 @@ def fetch_from_lrclib(artist: str, title: str, duration_sec: Optional[float] = N
         return None
 
 
+_TEKSTOWO_UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) Firefox/128.0"}
+
+
+def _tekstowo_clean(html_block: str) -> str:
+    import html as html_mod
+    text = re.sub(r'<br\s*/?>', '\n', html_block)
+    text = html_mod.unescape(re.sub(r'<[^>]+>', '', text))
+    # drop verse numbering ("1." alone or prefixing a line) and refrain markers
+    text = re.sub(r'^\s*\d+\.\s*', '', text, flags=re.M)
+    text = re.sub(r'^\s*(?:Ref\.?|Refren:?|x\d+)\s*$', '', text, flags=re.M | re.I)
+    # inline repeat markers at line ends: "... la la x2" / "(x4)"
+    text = re.sub(r'\s*\(?[xX]\s*\d+\)?\s*$', '', text, flags=re.M)
+    return re.sub(r'\n{3,}', '\n\n', text).strip()
+
+
+def fetch_from_tekstowo(artist: str, title: str) -> Optional[LyricsResult]:
+    """
+    Fetch lyrics from tekstowo.pl (Polish lyrics database, no API key).
+
+    Site structure (verified 2026-07): GET /szukaj?search-query=... returns
+    server-rendered results as <a href="/{artist-slug}/{title-slug}"
+    class="title" title="Artist - Title">; the song page holds lyrics inside
+    <div class="inner-text">. Plain text only (no timing).
+    """
+    try:
+        import time as time_mod
+        query = urllib.parse.quote_plus(f"{artist} {title}")
+        logger.info(f"Fetching lyrics from tekstowo.pl: {artist} - {title}")
+
+        def _tokens(s):
+            return {t for t in re.split(r'[^\w]+', s.lower()) if len(t) > 1}
+
+        want = _tokens(f"{artist} {title}")
+        best, best_score = None, 0.0
+        for attempt in range(2):
+            resp = requests.get(f"https://www.tekstowo.pl/szukaj?search-query={query}",
+                                headers=_TEKSTOWO_UA, timeout=10)
+            if resp.status_code != 200:
+                logger.debug(f"tekstowo: search HTTP {resp.status_code}")
+                return None
+            # scope to the results section — the page also carries a popular-songs
+            # sidebar with identically-marked anchors before it
+            section = resp.text
+            marker = section.find("Znalezione utwory")
+            if marker > 0:
+                section = section[marker:]
+            # anchors may or may not carry a title attr; label falls back to anchor text
+            hits = re.findall(
+                r'<a href="(/[^"]+)"\s+class="title"(?:\s+title="([^"]*)")?\s*>([^<]*)</a>',
+                section)
+            for href, title_attr, text_label in hits[:15]:
+                got = _tokens(title_attr or text_label)
+                score = len(want & got) / max(len(want), 1)
+                if score > best_score:
+                    best, best_score = href, score
+            if best_score >= 0.5:
+                break
+            # soft rate-limit: site swaps results for a rotating popular list;
+            # a short pause and one retry usually recovers
+            logger.debug("tekstowo: results look like the popular-list fallback, retrying")
+            time_mod.sleep(3)
+        if best is None or best_score < 0.5:
+            logger.debug(f"tekstowo: best match too weak ({best_score:.0%})")
+            return None
+
+        page = requests.get(f"https://www.tekstowo.pl{best}",
+                            headers=_TEKSTOWO_UA, timeout=10)
+        if page.status_code != 200:
+            return None
+        m = re.search(r'class="inner-text">(.*?)</div>', page.text, re.S)
+        if not m:
+            logger.debug("tekstowo: no inner-text block on song page")
+            return None
+        text = _tekstowo_clean(m.group(1))
+        if len(text) < 40:
+            return None
+        logger.info(f"tekstowo.pl: got {len(text)} chars of lyrics "
+                    f"(match {best_score:.0%}: {best})")
+        return LyricsResult(text=text, synced=None, source="tekstowo.pl")
+    except Exception as e:
+        logger.warning(f"tekstowo.pl fetch failed: {e}")
+        return None
+
+
 def fetch_from_lyrics_ovh(artist: str, title: str) -> Optional[LyricsResult]:
     """
     Fetch lyrics from Lyrics.ovh (free, no API key).
@@ -219,17 +303,30 @@ def fetch_lyrics(
             if result:
                 return result
         
+        # Try tekstowo.pl (Polish DB; first choice for pl vocals, general fallback otherwise)
+        import os
+        if os.environ.get("STRUM_VOCALS_LANG", "") == "pl":
+            result = fetch_from_tekstowo(artist, title_clean)
+            if result:
+                return result
+
         # Try Lyrics.ovh
         result = fetch_from_lyrics_ovh(artist, title_clean)
         if result:
             return result
-        
+
         # Try with original title
         if title_clean != title:
             result = fetch_from_lyrics_ovh(artist, title)
             if result:
                 return result
-        
+
+        # tekstowo as last resort for non-Polish too (it hosts plenty of intl songs)
+        if os.environ.get("STRUM_VOCALS_LANG", "") != "pl":
+            result = fetch_from_tekstowo(artist, title_clean)
+            if result:
+                return result
+
         return None
     
     # Use thread-based timeout (15s hard limit) because socket/SSL
@@ -237,7 +334,7 @@ def fetch_lyrics(
     try:
         with ThreadPoolExecutor(max_workers=1) as executor:
             future = executor.submit(_do_fetch)
-            result = future.result(timeout=15)
+            result = future.result(timeout=30)
             if result:
                 return result
     except FuturesTimeoutError:

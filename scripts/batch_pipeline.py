@@ -142,9 +142,11 @@ class BatchPipeline:
     def vocals_charter(self):
         """Lazy load vocals charter."""
         if self._vocals_charter is None and self.include_vocals:
+            import os
             from vocals_charter import VocalsCharter
             logger.info("Loading vocals charter (Whisper)...")
-            self._vocals_charter = VocalsCharter(whisper_model="medium")
+            self._vocals_charter = VocalsCharter(
+                whisper_model=os.environ.get("STRUM_WHISPER_MODEL", "large-v3"))
         return self._vocals_charter
     
     @property
@@ -250,8 +252,11 @@ class BatchPipeline:
             tempo_events_full = audio_info.get("tempo_events", None)
             logger.info(f"  BPM (grid-aligned): {tempo:.1f}  phase_offset={phase_offset_ms:.1f}ms")
         except Exception:
-            # Fallback: librosa.feature.rhythm.tempo (not beat_track which gives subharmonics)
-            tempo = librosa.feature.rhythm.tempo(y=y, sr=sr)
+            logger.warning("  grid-aligned tempo analysis failed, using librosa fallback:", exc_info=True)
+            # Fallback: tempo estimator (not beat_track which gives subharmonics).
+            # librosa 0.11 removed feature.rhythm; tempo lives at librosa.beat.tempo.
+            tempo_fn = getattr(librosa.beat, "tempo", None) or librosa.feature.rhythm.tempo
+            tempo = tempo_fn(y=y, sr=sr)
             if hasattr(tempo, '__len__'):
                 tempo = float(tempo[0])
             logger.info(f"  BPM (librosa): {tempo:.1f}")
@@ -1064,7 +1069,7 @@ class BatchPipeline:
             _reduce_to_easy,
         )
         
-        mid = mido.MidiFile(type=1, ticks_per_beat=ticks_per_beat)
+        mid = mido.MidiFile(type=1, ticks_per_beat=ticks_per_beat, charset='utf-8')
         ticks_per_sec = ticks_per_beat * tempo_bpm / 60
         
         # Tempo track
@@ -1768,7 +1773,7 @@ song_length = {duration_ms}
             
         except Exception as e:
             result.error = f"Preprocessing failed: {e}"
-            logger.error(f"  ✗ Preprocessing failed: {e}")
+            logger.exception(f"  ✗ Preprocessing failed: {e}")
             return result
         
         # Transcribe each instrument - isolated errors per instrument

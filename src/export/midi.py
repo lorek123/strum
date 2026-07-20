@@ -76,7 +76,7 @@ def export_drums_midi(
         config = MidiExportConfig()
     
     # Create MIDI file
-    mid = mido.MidiFile(type=1, ticks_per_beat=config.ticks_per_beat)
+    mid = mido.MidiFile(type=1, ticks_per_beat=config.ticks_per_beat, charset='utf-8')
     
     # Create tempo track
     if config.include_tempo_track:
@@ -419,7 +419,7 @@ def export_all_difficulties(
     }
     
     # Create MIDI file
-    mid = mido.MidiFile(type=1, ticks_per_beat=config.ticks_per_beat)
+    mid = mido.MidiFile(type=1, ticks_per_beat=config.ticks_per_beat, charset='utf-8')
     
     # Create tempo track
     if config.include_tempo_track:
